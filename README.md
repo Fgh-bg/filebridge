@@ -1,5 +1,8 @@
 # FileBridge
 
+[![下载最新版](https://img.shields.io/github/v/release/Fgh-bg/filebridge?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD)](https://github.com/Fgh-bg/filebridge/releases/latest)
+
+
 手机 ⇄ 电脑，隔空丢文件。
 
 **电脑上双击一个程序，手机上用浏览器打开它给的地址，就能互传**——图片、视频、文档、压缩包，拖过去就行，不压缩、不转码、不用账号、不走云端。
