@@ -96,9 +96,40 @@
 -token      访问密码，可选
 -open       启动后自动开浏览器，默认 true；服务器/无界面环境设 false
 -autostart  开机自启管理：install 装 / remove 卸 / status 看状态 / dump 只打印要写什么
+-shortcut   桌面快捷方式：create 建 / remove 删 / status 看 / dump 只打印要写什么
 ```
 
 ---
+
+## 桌面快捷方式（可选）
+
+想让程序**出现在桌面/启动台**，双击就能开，不用去翻文件夹：
+
+**macOS**：双击 `创建桌面快捷方式.command`。它会生成一个真正的 `FileBridge.app`
+（放在 `~/Applications`），桌面再放一个别名。之后可以把它拖进 Dock、丢进启动台，
+或者直接用聚焦（⌘ + 空格）搜 FileBridge。
+
+**Windows**：在程序目录开 PowerShell / CMD，跑：
+
+```bat
+filebridge-windows-x64.exe -shortcut=create
+```
+
+桌面就会出现 `FileBridge.lnk`，双击即可。也可以右键固定到任务栏/开始菜单。
+
+**Linux**：
+
+```bash
+./filebridge-linux-x64 -shortcut=create
+```
+
+会写 `~/Desktop/FileBridge.desktop` 和 `~/.local/share/applications/filebridge.desktop`
+（后者会让它出现在应用菜单里）。
+
+删除：把 `create` 换成 `remove`。查状态：`status`。
+
+> 快捷方式双击时如果程序已经在跑（比如装了开机自启），它不会报"端口被占用"，
+> 而是直接帮你把页面打开——多开也不会打架。
 
 ## 开机自启（可选）
 

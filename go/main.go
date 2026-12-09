@@ -46,6 +46,7 @@ var (
 	token     string
 	autoOpen  bool
 	autostart string
+	shortcut  string
 )
 
 // ---------------------------------------------------------------- 文件类型
@@ -913,6 +914,267 @@ func removeLinux() error {
 
 // ---------------------------------------------------------------- 启动
 
+// ================= 桌面快捷方式 =================
+//
+// 让程序“出现在设备里”，不用每次找命令：
+//
+//	macOS    生成 ~/Applications/FileBridge.app（真 .app，能拖进 Dock 和启动台），桌面放一个别名
+//	Windows  桌面 .lnk（用 PowerShell 的 WScript.Shell 造，不依赖任何第三方）
+//	Linux    ~/Desktop 和 ~/.local/share/applications 下的 .desktop
+//
+// 快捷方式双击时是“再跑一个实例”；如果已经有实例在跑，程序会探测到并
+// 直接打开浏览器（main 里处理端口占用），两个入口不会打架。
+
+const shortcutAppName = "FileBridge"
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func psQuote(s string) string { return strings.ReplaceAll(s, "'", "''") }
+
+func runPowerShell(script string) (string, error) {
+	out, err := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+		"-Command", script).CombinedOutput()
+	trimmed := strings.TrimSpace(string(out))
+	if err != nil {
+		return trimmed, fmt.Errorf("%v (%s)", err, trimmed)
+	}
+	return trimmed, nil
+}
+
+func runShortcutCommand(cmd string) {
+	switch strings.ToLower(strings.TrimSpace(cmd)) {
+	case "create", "install", "on", "enable":
+		where, err := installShortcut()
+		if err != nil {
+			log.Fatalf("建不了快捷方式: %v", err)
+		}
+		fmt.Println("✅ 快捷方式已创建")
+		fmt.Printf("   %s\n", where)
+		fmt.Println("   双击就能开；macOS 还能把它拖进 Dock")
+		fmt.Printf("   撤销：%s -shortcut=remove\n", progName())
+	case "remove", "off", "uninstall", "disable":
+		if err := removeShortcut(); err != nil {
+			log.Fatalf("删不掉快捷方式: %v", err)
+		}
+		fmt.Println("✅ 快捷方式已删除")
+	case "dump":
+		lines, err := shortcutDump()
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, l := range lines {
+			fmt.Println(l)
+		}
+	case "status":
+		on, where := shortcutStatus()
+		if on {
+			fmt.Printf("已有快捷方式\n  位置：%s\n", where)
+		} else {
+			fmt.Printf("没有快捷方式\n  查过：%s\n", where)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "未知的 -shortcut 值 %q，用 create / remove / status\n", cmd)
+		os.Exit(2)
+	}
+}
+
+func installShortcut() (string, error) {
+	exe := exePath()
+	switch runtime.GOOS {
+	case "darwin":
+		return installDarwinShortcut(exe)
+	case "windows":
+		return installWindowsShortcut(exe)
+	default:
+		return installLinuxShortcut(exe)
+	}
+}
+
+func removeShortcut() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		_ = os.Remove(filepath.Join(home, "Desktop", shortcutAppName+".app"))
+		return os.RemoveAll(filepath.Join(home, "Applications", shortcutAppName+".app"))
+	case "windows":
+		_, err := runPowerShell(`$ws = New-Object -ComObject WScript.Shell
+$p = Join-Path $ws.SpecialFolders('Desktop') 'FileBridge.lnk'
+Remove-Item $p -ErrorAction SilentlyContinue`)
+		return err
+	default:
+		var firstErr error
+		for _, p := range []string{
+			filepath.Join(home, "Desktop", "FileBridge.desktop"),
+			filepath.Join(home, ".local", "share", "applications", "filebridge.desktop"),
+		} {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+}
+
+func shortcutStatus() (bool, string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err.Error()
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		p := filepath.Join(home, "Applications", shortcutAppName+".app")
+		_, statErr := os.Stat(p)
+		return statErr == nil, p
+	case "windows":
+		out, _ := runPowerShell(`$ws = New-Object -ComObject WScript.Shell
+$p = Join-Path $ws.SpecialFolders('Desktop') 'FileBridge.lnk'
+if (Test-Path $p) { 'yes' } else { 'no' }`)
+		return strings.TrimSpace(out) == "yes", "Desktop\\FileBridge.lnk"
+	default:
+		p := filepath.Join(home, "Desktop", "FileBridge.desktop")
+		_, statErr := os.Stat(p)
+		return statErr == nil, p
+	}
+}
+
+func shortcutDump() ([]string, error) {
+	exe := exePath()
+	switch runtime.GOOS {
+	case "darwin":
+		return []string{
+			"Info.plist:\n" + darwinAppPlist(),
+			"Contents/MacOS/" + shortcutAppName + ":\n" + darwinShortcutLauncher(exe),
+		}, nil
+	case "windows":
+		return []string{"Windows 用 PowerShell 生成 Desktop\\FileBridge.lnk，指向 " + exe}, nil
+	default:
+		return []string{"FileBridge.desktop:\n" + linuxShortcutEntry(exe)}, nil
+	}
+}
+
+// ---- macOS ----
+
+func darwinAppPlist() string {
+	return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>FileBridge</string>
+	<key>CFBundleDisplayName</key><string>FileBridge</string>
+	<key>CFBundleIdentifier</key><string>com.filebridge.launcher</string>
+	<key>CFBundleVersion</key><string>1.0.0</string>
+	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleExecutable</key><string>FileBridge</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>LSUIElement</key><false/>
+</dict>
+</plist>
+`
+}
+
+func darwinShortcutLauncher(exe string) string {
+	return "#!/bin/sh\n# FileBridge 启动器\nexec " + shellQuote(exe) + " -open=true\n"
+}
+
+func installDarwinShortcut(exe string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	appDir := filepath.Join(home, "Applications", shortcutAppName+".app")
+	contents := filepath.Join(appDir, "Contents")
+	macOS := filepath.Join(contents, "MacOS")
+	if err := os.MkdirAll(macOS, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(contents, "Info.plist"),
+		[]byte(darwinAppPlist()), 0o644); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(macOS, shortcutAppName),
+		[]byte(darwinShortcutLauncher(exe)), 0o755); err != nil {
+		return "", err
+	}
+
+	// 顺手在桌面放个别名（桌面是 iCloud 托管时可能失败，不影响主流程）
+	desk := filepath.Join(home, "Desktop")
+	if mkErr := os.MkdirAll(desk, 0o755); mkErr == nil {
+		link := filepath.Join(desk, shortcutAppName+".app")
+		_ = os.Remove(link)
+		_ = os.Symlink(appDir, link)
+	}
+	return appDir, nil
+}
+
+// ---- Windows ----
+
+func installWindowsShortcut(exe string) (string, error) {
+	dir := filepath.Dir(exe)
+	ps := fmt.Sprintf(`$ws = New-Object -ComObject WScript.Shell
+$desk = $ws.SpecialFolders('Desktop')
+$p = Join-Path $desk 'FileBridge.lnk'
+$lnk = $ws.CreateShortcut($p)
+$lnk.TargetPath = '%s'
+$lnk.WorkingDirectory = '%s'
+$lnk.Arguments = '-open=true'
+$lnk.Description = 'FileBridge 手机文件互传'
+$lnk.Save()
+Write-Output $p`, psQuote(exe), psQuote(dir))
+	return runPowerShell(ps)
+}
+
+// ---- Linux ----
+
+func linuxShortcutEntry(exe string) string {
+	quoted := `"` + strings.ReplaceAll(exe, `"`, `\"`) + `"`
+	return "[Desktop Entry]\n" +
+		"Type=Application\n" +
+		"Name=FileBridge\n" +
+		"Comment=手机 ⇄ 电脑 文件互传\n" +
+		"Exec=" + quoted + " -open=true\n" +
+		"Terminal=false\n" +
+		"Categories=Utility;Network;\n" +
+		"StartupNotify=false\n"
+}
+
+func installLinuxShortcut(exe string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	entry := linuxShortcutEntry(exe)
+	var made []string
+	for _, dir := range []string{
+		filepath.Join(home, "Desktop"),
+		filepath.Join(home, ".local", "share", "applications"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			continue
+		}
+		name := "FileBridge.desktop"
+		if strings.Contains(dir, "applications") {
+			name = "filebridge.desktop"
+		}
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(entry), 0o755); err != nil {
+			continue
+		}
+		made = append(made, p)
+	}
+	if len(made) == 0 {
+		return "", errors.New("桌面和应用目录都写不进去")
+	}
+	return strings.Join(made, "\n   "), nil
+}
+
 func cleanupStale() {
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
@@ -925,6 +1187,26 @@ func cleanupStale() {
 			_ = os.Remove(filepath.Join(tmpDir, e.Name()))
 		}
 	}
+}
+
+// probeSelf 判断端口上跑的是不是另一个 FileBridge 实例。
+func probeSelf(port int) bool {
+	c := &http.Client{Timeout: 900 * time.Millisecond}
+	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d/api/info", port))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var v struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&v); err != nil {
+		return false
+	}
+	return v.OK
 }
 
 func openBrowser(u string) {
@@ -963,11 +1245,16 @@ func main() {
 	flag.StringVar(&token, "token", os.Getenv("FILEBRIDGE_TOKEN"), "访问密码（可选）")
 	flag.BoolVar(&autoOpen, "open", true, "启动后自动打开浏览器（服务器/无界面环境用 -open=false）")
 	flag.StringVar(&autostart, "autostart", "", "开机自启管理：install 装 / remove 卸 / status 看状态（装完即退出，不启动服务）")
+	flag.StringVar(&shortcut, "shortcut", "", "桌面快捷方式：create 建 / remove 删 / status 看（操作完即退出，不启动服务）")
 	flag.Parse()
 
-	// 只管自启、不启动服务
+	// 只管管理类操作、不启动服务
 	if autostart != "" {
 		runAutostartCommand(autostart)
+		return
+	}
+	if shortcut != "" {
+		runShortcutCommand(shortcut)
 		return
 	}
 
@@ -1010,16 +1297,26 @@ func main() {
 		// 不设 WriteTimeout：大文件下载/上传要跑很久
 	}
 
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
-	if err != nil {
-		log.Fatalf("端口 %d 用不了（可能已经开着一个 FileBridge）: %v", port, err)
-	}
-
-	banner()
 	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
 	if token != "" {
 		url += "?token=" + token
 	}
+
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		// 端口被占：如果占着的是另一个 FileBridge（双击了两次快捷方式、或者自启已经在跑），
+		// 不报错，直接把页面打开。
+		if probeSelf(port) {
+			fmt.Printf("FileBridge 已经在跑了（端口 %d），直接给你打开页面。\n", port)
+			if autoOpen {
+				openBrowser(url)
+			}
+			return
+		}
+		log.Fatalf("端口 %d 用不了: %v", port, err)
+	}
+
+	banner()
 	if autoOpen {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
