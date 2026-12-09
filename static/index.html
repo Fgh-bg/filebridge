@@ -720,10 +720,52 @@
       for (const v of sent.values()) s += v;
       return Math.min(s, size);
     };
+
+    // ---- 实时速度 ----
+    // 取最近 1.5 秒的滑动窗口，既跟得上又不会因为网络抖动乱跳。
+    // 每 300ms 才重算一次，paint 被调得再勤也不加重负担。
+    const t0 = performance.now();
+    const samples = [];
+    let speed = 0;
+    let lastSample = 0;
+
+    const curSpeed = () => {
+      const now = performance.now();
+      if (now - lastSample < 300 && speed) return speed;
+      lastSample = now;
+      const b = totalSent();
+      samples.push({ t: now, b });
+      while (samples.length > 2 && now - samples[0].t > 1500) samples.shift();
+      const first = samples[0];
+      const dt = (now - first.t) / 1000;
+      if (dt >= 0.2) {
+        const inst = (b - first.b) / dt;
+        speed = speed ? speed * 0.6 + inst * 0.4 : inst;
+      }
+      return speed;
+    };
+
+    const fmtEta = (sec) => {
+      if (!isFinite(sec) || sec <= 0) return "";
+      if (sec < 60) return Math.max(1, Math.round(sec)) + "s";
+      return Math.floor(sec / 60) + "m" + String(Math.round(sec % 60)).padStart(2, "0") + "s";
+    };
+
     const paint = (done) => {
-      const pct = Math.min(100, Math.round((totalSent() / size) * 100));
+      const sentBytes = totalSent();
+      const pct = Math.min(100, Math.round((sentBytes / size) * 100));
       bar.style.width = pct + "%";
-      sub.textContent = pct + "% · " + fmtSize(size) + (parts > 1 ? ` · ${done}/${parts} 片` : "");
+      const spd = curSpeed();
+      let txt = pct + "%";
+      if (spd > 2048) {
+        const mb = spd / 1048576;
+        txt += " · " + (mb >= 10 ? mb.toFixed(0) : mb.toFixed(1)) + " MB/s";
+        const eta = fmtEta((size - sentBytes) / spd);
+        if (eta) txt += " · 剩 " + eta;
+      }
+      txt += " · " + fmtSize(size);
+      if (parts > 1) txt += ` · ${done}/${parts} 片`;
+      sub.textContent = txt;
     };
 
     async function worker() {
@@ -771,7 +813,8 @@
 
       jobEl.classList.add("done");
       bar.style.width = "100%";
-      sub.textContent = "✓ 完成 · " + fmtSize(size);
+      const avg = size / Math.max(0.001, (performance.now() - t0) / 1000) / 1048576;
+      sub.textContent = "✓ 完成 · " + fmtSize(size) + (avg >= 0.1 ? " · 平均 " + avg.toFixed(avg >= 10 ? 0 : 1) + " MB/s" : "");
       setTimeout(() => {
         jobEl.style.transition = "opacity .35s, transform .35s";
         jobEl.style.opacity = "0";
