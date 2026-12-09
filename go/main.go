@@ -1195,8 +1195,28 @@ func darwinAppPlist() string {
 `
 }
 
-func darwinShortcutLauncher(exe string) string {
-	return "#!/bin/sh\n# FileBridge 启动器\nexec " + shellQuote(exe) + " -open=true\n"
+// 启动器不再指向外部路径，而是启动被复制进 app 里的那份程序，
+// 这样 .app 是自包含的：挪走/删掉下载的原文件也不影响桌面图标。
+func darwinShortcutLauncher(_ string) string {
+	return "#!/bin/sh\n# FileBridge 启动器\nexec \"$(dirname \"$0\")/FileBridge-bin\" -open=true\n"
+}
+
+// copyFile 复制文件并保留可执行位。
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func installDarwinShortcut(exe string) (string, error) {
@@ -1213,6 +1233,10 @@ func installDarwinShortcut(exe string) (string, error) {
 	if err := os.WriteFile(filepath.Join(contents, "Info.plist"),
 		[]byte(darwinAppPlist()), 0o644); err != nil {
 		return "", err
+	}
+	// 把程序本体复制进 app，别让桌面图标只是个指向 dist 的快捷方式
+	if err := copyFile(exe, filepath.Join(macOS, "FileBridge-bin")); err != nil {
+		return "", fmt.Errorf("复制程序到 app 里失败: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(macOS, shortcutAppName),
 		[]byte(darwinShortcutLauncher(exe)), 0o755); err != nil {
