@@ -1,0 +1,22 @@
+# 运行时数据
+data/
+logs/
+.tmp/
+.pylib/
+
+# Go 构建产物
+dist/
+go/static/
+go/.gocache/
+go/.gotmp/
+go/*.exe
+go/*.test
+go/filebridge*
+
+# 工具链（250MB，重建时再下）
+.toolchain/
+
+# 系统垃圾
+.DS_Store
+*.pyc
+__pycache__/
