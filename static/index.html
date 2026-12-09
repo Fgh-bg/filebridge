@@ -280,9 +280,38 @@
     .card .ops{opacity:1;background:none}
     .op{background:rgba(10,15,24,.72)}
   }
+
+  /* PIN 登录 */
+  .pin-gate{position:fixed;inset:0;z-index:300;display:none;align-items:center;justify-content:center;
+    background:radial-gradient(900px 500px at 50% -10%, #1b2a45, transparent 70%), #070b14;padding:24px}
+  .pin-gate.on{display:flex}
+  .pin-box{width:min(360px,100%);text-align:center}
+  .pin-logo{font-size:44px;line-height:1;margin-bottom:14px;filter:drop-shadow(0 8px 24px rgba(59,130,246,.45))}
+  .pin-box h1{font-size:20px;font-weight:650;margin:0 0 8px}
+  .pin-box p{font-size:13px;color:#94a3b8;margin:0 0 20px;line-height:1.6}
+  .pin-box input{width:100%;box-sizing:border-box;padding:14px;border-radius:12px;text-align:center;
+    font-size:24px;letter-spacing:.2em;font-variant-numeric:tabular-nums;color:#e2e8f0;
+    background:rgba(148,163,184,.08);border:1px solid rgba(148,163,184,.22);outline:none;font-family:inherit}
+  .pin-box input:focus{border-color:rgba(96,165,250,.7);box-shadow:0 0 0 3px rgba(96,165,250,.18)}
+  .pin-box button{width:100%;margin-top:12px;padding:13px;border-radius:12px;border:0;cursor:pointer;
+    font-size:15px;font-weight:600;color:#fff;background:linear-gradient(135deg,#3b82f6,#22d3ee);
+    box-shadow:0 8px 24px rgba(59,130,246,.3);font-family:inherit}
+  .pin-box button:disabled{opacity:.6;cursor:default}
+  .pin-err{font-size:13px;color:#f87171;margin:12px 0 0;min-height:18px}
 </style>
 </head>
 <body>
+<div id="pinGate" class="pin-gate">
+  <div class="pin-box">
+    <div class="pin-logo">🔐</div>
+    <h1>输入 PIN 进入</h1>
+    <p>PIN 显示在运行 FileBridge 的那个窗口里</p>
+    <input id="pinInput" type="tel" inputmode="numeric" autocomplete="one-time-code" maxlength="16" placeholder="• • • •">
+    <button id="pinBtn">进入</button>
+    <p class="pin-err" id="pinErr"></p>
+  </div>
+</div>
+
 <div class="wrap">
   <header>
     <div class="logo"><span class="dot">⇄</span>FileBridge</div>
@@ -956,10 +985,50 @@
     if (s) s.innerHTML = "图片 / 视频 / 文档 · 任意文件<br>选完自动开始传，不用等";
   }
 
+  /* ---------------- PIN 登录 ---------------- */
+  function showPinGate() {
+    $("#pinGate").classList.add("on");
+    setTimeout(() => $("#pinInput").focus(), 80);
+  }
+
+  async function doLogin() {
+    const v = $("#pinInput").value.trim();
+    if (!v) return;
+    const btn = $("#pinBtn");
+    $("#pinErr").textContent = "";
+    btn.disabled = true;
+    btn.textContent = "验证…";
+    try {
+      const r = await fetch("/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pin: v }),
+      });
+      if (r.ok) { location.reload(); return; }
+      const d = await r.json().catch(() => ({}));
+      $("#pinErr").textContent = d.error || "PIN 不对";
+      $("#pinInput").select();
+    } catch (e) {
+      $("#pinErr").textContent = "连不上电脑";
+    }
+    btn.disabled = false;
+    btn.textContent = "进入";
+  }
+
+  $("#pinBtn").addEventListener("click", doLogin);
+  $("#pinInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+
   /* ---------------- boot ---------------- */
-  loadInfo();
-  loadList();
-  setInterval(() => { if (!document.hidden) loadList(); }, 15000);
+  async function boot() {
+    let r = null;
+    try { r = await fetch("/api/info", { cache: "no-store" }); } catch (e) {}
+    if (!r || r.status === 401) { showPinGate(); return; }
+    try { state.info = await r.json(); } catch (e) {}
+    renderAddr();
+    loadList();
+    setInterval(() => { if (!document.hidden) loadList(); }, 15000);
+  }
+  boot();
 })();
 </script>
 </body>

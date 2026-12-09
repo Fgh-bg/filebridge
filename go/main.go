@@ -6,6 +6,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -44,10 +45,13 @@ var (
 	dataDir   string
 	tmpDir    string
 	port      int
-	token     string
+	pin       string
 	autoOpen  bool
 	autostart string
 	shortcut  string
+
+	authMu  sync.Mutex
+	authTok string
 )
 
 // ---------------------------------------------------------------- 文件类型
@@ -683,8 +687,9 @@ func serveManifest(w http.ResponseWriter, r *http.Request) {
 func handler(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 
-	if token != "" && !tokenOK(r) {
-		writeErr(w, 401, "需要密码")
+	// 放行：登录页、登录接口、静态资源；其余一律要已登录
+	if !publicPath(p) && !authOK(r) {
+		writeErr(w, 401, "需要 PIN")
 		return
 	}
 
@@ -704,6 +709,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		apiList(w, r)
 	case p == "/api/history":
 		apiHistory(w, r)
+	case p == "/api/login":
+		apiLogin(w, r)
 	case p == "/api/info":
 		apiInfo(w, r)
 
@@ -742,11 +749,80 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func tokenOK(r *http.Request) bool {
-	if r.Header.Get("X-FileBridge-Token") == token {
+// publicPath 是不用登录就能看的：页面本身（里面只有登录框）、图标、清单。
+func publicPath(p string) bool {
+	if p == "/" || p == "/index.html" || p == "/api/login" ||
+		p == "/manifest.webmanifest" || p == "/apple-touch-icon.png" {
 		return true
 	}
-	return r.URL.Query().Get("token") == token
+	return strings.HasPrefix(p, "/icon-") && strings.HasSuffix(p, ".png")
+}
+
+// authOK：登录成功时下发的 cookie 要和内存里的一致（重启后作废，要重新输 PIN）。
+func authOK(r *http.Request) bool {
+	if pin == "" {
+		return true // 理论上不会，兜底
+	}
+	c, err := r.Cookie("fb_auth")
+	if err != nil || c.Value == "" {
+		return false
+	}
+	authMu.Lock()
+	defer authMu.Unlock()
+	return authTok != "" && c.Value == authTok
+}
+
+// loadOrCreatePIN：没有指定就用文件里存的那个；文件也没有就随机生成并记住。
+func loadOrCreatePIN(dir string) string {
+	p := filepath.Join(dir, ".pin")
+	if b, err := os.ReadFile(p); err == nil {
+		s := strings.TrimSpace(string(b))
+		if len(s) >= 4 && len(s) <= 16 {
+			return s
+		}
+	}
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return "123456"
+	}
+	n := (uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])) % 1000000
+	s := fmt.Sprintf("%06d", n)
+	_ = os.WriteFile(p, []byte(s+"\n"), 0o600)
+	return s
+}
+
+func apiLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, 405, "POST only")
+		return
+	}
+	var req struct {
+		PIN string `json:"pin"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, 400, "格式不对")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(req.PIN), []byte(pin)) != 1 {
+		time.Sleep(400 * time.Millisecond) // 拖慢暴力猜
+		writeErr(w, 401, "PIN 不对")
+		return
+	}
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		writeErr(w, 500, "生成令牌失败")
+		return
+	}
+	tok := hex.EncodeToString(b)
+	authMu.Lock()
+	authTok = tok
+	authMu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name: "fb_auth", Value: tok, Path: "/",
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		MaxAge: 86400 * 30,
+	})
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // ---------------------------------------------------------------- 开机自启
@@ -1386,6 +1462,7 @@ func banner() {
 		fmt.Printf("    备用 IP    http://%s:%d\n", ip, port)
 	}
 	fmt.Println()
+	fmt.Printf("    访问 PIN   %s\n", pin)
 	fmt.Printf("    文件目录   %s\n", dataDir)
 	fmt.Println("    手机和电脑连同一个 Wi-Fi 就行，Ctrl+C 退出")
 	fmt.Println()
@@ -1394,7 +1471,7 @@ func banner() {
 func main() {
 	flag.IntVar(&port, "port", defaultPort, "监听端口")
 	flag.StringVar(&dataDir, "data", "", "文件存放目录（默认在程序旁边的 data/）")
-	flag.StringVar(&token, "token", os.Getenv("FILEBRIDGE_TOKEN"), "访问密码（可选）")
+	flag.StringVar(&pin, "pin", os.Getenv("FILEBRIDGE_PIN"), "访问 PIN（不填就自动生成，存在文件目录的 .pin 里）")
 	flag.BoolVar(&autoOpen, "open", true, "启动后自动打开浏览器（服务器/无界面环境用 -open=false）")
 	flag.StringVar(&autostart, "autostart", "", "开机自启管理：install 装 / remove 卸 / status 看状态（装完即退出，不启动服务）")
 	flag.StringVar(&shortcut, "shortcut", "", "桌面快捷方式：create 建 / remove 删 / status 看（操作完即退出，不启动服务）")
@@ -1441,6 +1518,12 @@ func main() {
 		log.Fatalf("建不了临时目录 %s: %v", tmpDir, err)
 	}
 
+	if pin == "off" || pin == "none" {
+		pin = "" // 明确关掉
+	} else if pin == "" {
+		pin = loadOrCreatePIN(dataDir)
+	}
+
 	cleanupStale()
 
 	srv := &http.Server{
@@ -1450,9 +1533,6 @@ func main() {
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
-	if token != "" {
-		url += "?token=" + token
-	}
 
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {

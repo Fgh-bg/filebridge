@@ -15,6 +15,8 @@ FileBridge —— 电脑 ⇄ 手机 局域网互传
 
 import argparse
 import base64
+import hmac
+import secrets
 import io
 import json
 import mimetypes
@@ -43,6 +45,40 @@ CHUNK = 4 * 1024 * 1024          # 前端分片大小，仅用于展示/校验
 MAX_NAME = 180                   # 文件名最大长度（字节数近似）
 STALE_SECONDS = 24 * 3600        # 临时分片多久没动就清掉
 START_TS = time.time()
+
+# ---- 访问 PIN ----
+# 程序启动时如果没有指定，就用文件里存的；没有就随机生成并记住。
+PIN = os.environ.get("FILEBRIDGE_PIN", "")
+AUTH_TOKEN = ""
+_AUTH_LOCK = threading.Lock()
+_AUTH_TRIES = {}
+
+# 不用登录就能看的东西：登录页本身、图标、清单
+PUBLIC_PATHS = {
+    "/", "/index.html", "/manifest.webmanifest", "/favicon.ico", "/favicon.png",
+    "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/api/login",
+}
+
+
+def is_public(path: str) -> bool:
+    return path in PUBLIC_PATHS or path.startswith("/static/")
+
+
+def load_or_create_pin(folder: Path) -> str:
+    f = folder / ".pin"
+    try:
+        saved = f.read_text(encoding="utf-8").strip()
+        if 4 <= len(saved) <= 16:
+            return saved
+    except OSError:
+        pass
+    fresh = "%06d" % secrets.randbelow(1000000)
+    try:
+        f.write_text(fresh + "\n", encoding="utf-8")
+        os.chmod(f, 0o600)
+    except OSError:
+        pass
+    return fresh
 
 # ---------------------------------------------------------------------------
 # MIME 补全（macOS 的 mimetypes 对部分新格式不认识）
@@ -471,11 +507,24 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(piece)
         return b"".join(chunks)
 
+    # ---------------- 认证 ----------------
+    def _authed(self) -> bool:
+        if not PIN:
+            return True
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "fb_auth":
+                with _AUTH_LOCK:
+                    return bool(AUTH_TOKEN) and hmac.compare_digest(v, AUTH_TOKEN)
+        return False
 
 
 # ---------------- 路由 ----------------
     def do_GET(self):
         path, q = self._query()
+        if not is_public(path) and not self._authed():
+            return self._error(401, "需要 PIN")
         if path == "/" or path == "/index.html":
             return self._serve_static("index.html")
         if path.startswith("/static/"):
@@ -503,7 +552,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path, q = self._query()
+        if not is_public(path) and not self._authed():
+            return self._error(401, "需要 PIN")
         try:
+            if path == "/api/login":
+                return self._api_login()
             if path == "/api/upload":
                 return self._api_upload(q)
             if path == "/api/finish":
@@ -638,6 +691,35 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     # ---------------- API ----------------
+    def _api_login(self):
+        global AUTH_TOKEN
+        ip = self.client_address[0]
+        now = time.time()
+        # 同一个 IP 每分钟最多试 10 次，防暴力猜
+        window = _AUTH_TRIES.setdefault(ip, [])
+        window[:] = [t for t in window if now - t < 60]
+        if len(window) >= 10:
+            return self._error(429, "试太多次了，等一分钟")
+        window.append(now)
+
+        try:
+            body = json.loads((self._read_body(4096) or b"{}").decode("utf-8"))
+            supplied = str(body.get("pin", "")).strip()
+        except Exception:                            # noqa: BLE001
+            return self._error(400, "格式不对")
+        if not supplied.isascii():
+            return self._error(401, "PIN 不对")
+        if not PIN or not hmac.compare_digest(supplied, PIN):
+            time.sleep(0.4)
+            return self._error(401, "PIN 不对")
+        AUTH_TOKEN = secrets.token_hex(24)
+        with _AUTH_LOCK:
+            tok = AUTH_TOKEN
+        self._send(
+            200, json.dumps({"ok": True}), "application/json; charset=utf-8",
+            extra={"Set-Cookie": "fb_auth=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000" % tok},
+        )
+
     def _api_info(self):
         ips = local_ips()
         port = self.server.server_address[1]
@@ -827,6 +909,8 @@ def banner(port):
     lines += [
         "",
         f"  .local 解析不了就改用上面的 IP（部分安卓 / 访客 Wi-Fi 会挡 mDNS）",
+        f"  访问 PIN     :  {PIN}",
+        f"                 ↑ 手机打开网页后输这个",
         f"  文件存放目录 :  {DATA}",
         "  停止服务     :  Ctrl + C",
         "",
@@ -846,6 +930,12 @@ def main():
     TMP = ROOT / ".tmp"
     DATA.mkdir(parents=True, exist_ok=True)
     TMP.mkdir(parents=True, exist_ok=True)
+
+    global PIN
+    if PIN in ("off", "none"):
+        PIN = ""
+    elif not PIN:
+        PIN = load_or_create_pin(DATA)
 
     n = cleanup_stale()
     if n:
