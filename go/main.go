@@ -1274,7 +1274,7 @@ func darwinAppPlist() string {
 // 启动器不再指向外部路径，而是启动被复制进 app 里的那份程序，
 // 这样 .app 是自包含的：挪走/删掉下载的原文件也不影响桌面图标。
 func darwinShortcutLauncher(_ string) string {
-	return "#!/bin/sh\n# FileBridge 启动器\nexec \"$(dirname \"$0\")/FileBridge-bin\" -open=true\n"
+	return "#!/bin/sh\n# FileBridge 启动器\n# 数据放用户主目录，别藏进 .app 包里\nexec \"$(dirname \"$0\")/FileBridge-bin\" -open=true -data \"$HOME/FileBridge\"\n"
 }
 
 // copyFile 复制文件并保留可执行位。
