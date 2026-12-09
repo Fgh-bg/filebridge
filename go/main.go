@@ -1071,6 +1071,7 @@ func darwinAppPlist() string {
 	<key>CFBundleShortVersionString</key><string>1.0.0</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleExecutable</key><string>FileBridge</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>LSMinimumSystemVersion</key><string>11.0</string>
 	<key>NSHighResolutionCapable</key><true/>
@@ -1102,6 +1103,19 @@ func installDarwinShortcut(exe string) (string, error) {
 	if err := os.WriteFile(filepath.Join(macOS, shortcutAppName),
 		[]byte(darwinShortcutLauncher(exe)), 0o755); err != nil {
 		return "", err
+	}
+
+	// 塞个图标，别让它在 Dock 里是一块白板
+	if png, readErr := staticFS.ReadFile("static/icon-512.png"); readErr == nil {
+		resources := filepath.Join(contents, "Resources")
+		if os.MkdirAll(resources, 0o755) == nil {
+			tmpPng := filepath.Join(os.TempDir(), "filebridge-icon.png")
+			if os.WriteFile(tmpPng, png, 0o644) == nil {
+				_ = exec.Command("sips", "-s", "format", "icns", tmpPng,
+					"--out", filepath.Join(resources, "AppIcon.icns")).Run()
+				_ = os.Remove(tmpPng)
+			}
+		}
 	}
 
 	// 顺手在桌面放个别名（桌面是 iCloud 托管时可能失败，不影响主流程）
