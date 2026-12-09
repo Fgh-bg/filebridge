@@ -25,7 +25,9 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime
 import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -363,6 +365,60 @@ def icon_bytes(size: int) -> bytes:
 # ---------------------------------------------------------------------------
 # 请求处理
 # ---------------------------------------------------------------------------
+# ---------------- 上传历史 ----------------
+# 每次上传完成记一条，存 data/.history.jsonl。
+# 记录文件超过 10MB 就只留最近 HIST_KEEP 条。
+
+hist_lock = threading.Lock()
+HIST_KEEP = 800
+HIST_MAX = 10 * 1024 * 1024
+
+
+def hist_path():
+    return DATA / ".history.jsonl"
+
+
+def record_history(name, size, ip):
+    entry = {
+        "name": name,
+        "size": int(size),
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "ip": ip,
+    }
+    with hist_lock:
+        try:
+            with hist_path().open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            return
+        try:
+            p = hist_path()
+            if p.stat().st_size > HIST_MAX:
+                lines = p.read_text(encoding="utf-8").splitlines()
+                p.write_text("\n".join(lines[-HIST_KEEP:]) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def read_history(limit):
+    with hist_lock:
+        try:
+            lines = hist_path().read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+    out = []
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            continue
+    out.reverse()
+    return out[:limit] if limit > 0 else out
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "FileBridge/1.0"
     protocol_version = "HTTP/1.1"
@@ -415,7 +471,9 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(piece)
         return b"".join(chunks)
 
-    # ---------------- 路由 ----------------
+
+
+# ---------------- 路由 ----------------
     def do_GET(self):
         path, q = self._query()
         if path == "/" or path == "/index.html":
@@ -426,6 +484,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_info()
         if path == "/api/list":
             return self._api_list()
+        if path == "/api/history":
+            return self._api_history(q)
         if path == "/manifest.webmanifest":
             return self._serve_manifest()
         if path in ("/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.png"):
@@ -605,6 +665,15 @@ class Handler(BaseHTTPRequestHandler):
             "started": int(START_TS),
         })
 
+    def _api_history(self, q):
+        try:
+            limit = int(q.get("limit", "100"))
+        except ValueError:
+            limit = 100
+        limit = max(1, min(limit, 1000))
+        items = read_history(limit)
+        return self._json({"ok": True, "items": items, "total": len(items)})
+
     def _api_list(self):
         items = []
         for p in DATA.iterdir():
@@ -695,6 +764,7 @@ class Handler(BaseHTTPRequestHandler):
         meta_p.unlink(missing_ok=True)
 
         st = final.stat()
+        record_history(final.name, st.st_size, self.client_address[0])
         self._json({
             "ok": True,
             "name": final.name,

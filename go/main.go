@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -402,6 +403,111 @@ func apiUpload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ================= 上传历史 =================
+//
+// 每次上传完成记一条：文件名、大小、时间、来自哪台设备。
+// 存成 data/.history.jsonl，一行一条 JSON，最新追加在末尾。
+// 记录文件超过 10MB 就只留最近 histKeep 条（老大要的 10MB 上限落在这里）。
+
+type histEntry struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	Time string `json:"time"`
+	IP   string `json:"ip"`
+}
+
+var histMu sync.Mutex
+
+const (
+	histKeep    = 800
+	histMaxSize = 10 * 1024 * 1024
+)
+
+func historyPath() string { return filepath.Join(dataDir, ".history.jsonl") }
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func appendHistory(e histEntry) {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	histMu.Lock()
+	defer histMu.Unlock()
+	f, err := os.OpenFile(historyPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(b, '\n'))
+	_ = f.Close()
+	trimHistoryLocked()
+}
+
+// trimHistoryLocked 只在文件超过 10MB 时动手，平时不读不写。
+// 调用方必须已经拿着 histMu。
+func trimHistoryLocked() {
+	p := historyPath()
+	st, err := os.Stat(p)
+	if err != nil || st.Size() <= histMaxSize {
+		return
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) > histKeep {
+		lines = lines[len(lines)-histKeep:]
+	}
+	_ = os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+}
+
+func readHistory(limit int) []histEntry {
+	histMu.Lock()
+	defer histMu.Unlock()
+	data, err := os.ReadFile(historyPath())
+	if err != nil {
+		return []histEntry{}
+	}
+	out := make([]histEntry, 0, 64)
+	for _, ln := range strings.Split(string(data), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		var e histEntry
+		if json.Unmarshal([]byte(ln), &e) == nil {
+			out = append(out, e)
+		}
+	}
+	// 最新的排最前
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func apiHistory(w http.ResponseWriter, r *http.Request) {
+	noCache(w)
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	items := readHistory(limit)
+	writeJSON(w, 200, map[string]any{"ok": true, "items": items, "total": len(items)})
+}
+
 func apiFinish(w http.ResponseWriter, r *http.Request) {
 	noCache(w)
 	id := sanitizeID(r.URL.Query().Get("id"))
@@ -445,6 +551,12 @@ func apiFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = os.Remove(meta)
+	appendHistory(histEntry{
+		Name: final,
+		Size: st.Size(),
+		Time: time.Now().Format(time.RFC3339),
+		IP:   clientIP(r),
+	})
 	writeJSON(w, 200, map[string]any{
 		"ok":   true,
 		"name": final,
@@ -590,6 +702,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 	case p == "/api/list":
 		apiList(w, r)
+	case p == "/api/history":
+		apiHistory(w, r)
 	case p == "/api/info":
 		apiInfo(w, r)
 
